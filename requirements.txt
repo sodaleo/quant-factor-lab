@@ -1,0 +1,5 @@
+# Runtime: pure Python standard library, no third-party packages required.
+# Optional, only if you extend this project with real data / plotting:
+# akshare>=1.12
+# tushare>=1.4
+# matplotlib>=3.7
