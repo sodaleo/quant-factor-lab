@@ -112,6 +112,10 @@ python main.py --panel data/panel.csv
 
 数据文件 `data/panel.csv` 与 `token.txt` 均已加入 `.gitignore`，不会上传到 GitHub。高校师生可向 Tushare 申请免费 2000/5000 积分权限。
 
+### 真实数据实证结果（2024 年，动量 + 低波）
+
+完整分析与归因见 **[docs/real_data_2024.md](docs/real_data_2024.md)**，净值曲线与 IC 表归档在 `results/real_2024/`。摘要：5,433 只股票 × 242 日、129 万行；样本内低波 IC = +0.0488（t = 2.32），净夏普 0.50；样本外撞上 2024 年 9 月底急涨行情，风格反转导致净夏普 -1.02。该结果如实展示了单因子在多市场状态（regime）下的失效风险，而非挑选漂亮曲线。
+
 后续进阶：
 1. 把 `tradable` 标记接入 `backtest.py`，过滤停牌 / 涨跌停 / ST / 次新。
 2. 增加滚动窗口样本外检验（walk-forward）与 Barra 风格归因。
