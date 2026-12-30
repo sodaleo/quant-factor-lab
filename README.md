@@ -22,7 +22,8 @@
 
 ```
 quant-factor-lab/
-├── main.py                  # 一键运行入口
+├── main.py                  # 一键运行入口（支持 --panel 接入真实数据）
+├── fetch_tushare.py         # Tushare Pro 数据抓取与 point-in-time 对齐
 ├── src/
 │   ├── data.py              # 合成面板数据（替换成真实数据只需改这里）
 │   ├── factors.py           # 动量 / 价值 / 低波 / 质量 / 市值
@@ -82,13 +83,33 @@ size        IS mean IC=-0.0126  ICIR=-0.24  t=-2.89
 | 回测与风控 | `src/backtest.py:long_short_backtest` |
 | 结果交付 | `results/` 下的 CSV 与净值曲线 |
 
-## 接入真实数据（进阶路线）
+## 接入真实数据（Tushare Pro）
 
-1. 用 `akshare` / `tushare` 下载 A 股日频行情与财报，落到 `data/raw/`（已在 `.gitignore` 中排除大文件）。
-2. 把 `make_synthetic_panel()` 换成读取本地 CSV，保持返回的行字典字段一致。
-3. 处理**复权价、停牌、涨跌停不可成交、幸存者偏差**，并按财报公告日对齐（point-in-time）。
-4. 增加滚动窗口样本外检验（walk-forward）与 Barra 风格归因。
-5. 把真实结果图表与结论写进 README 或 `docs/report.md`。
+```bash
+pip install tushare pandas
+set TUSHARE_TOKEN=你的token          # PowerShell: $env:TUSHARE_TOKEN="你的token"
+python fetch_tushare.py --start 20200101 --end 20251231
+python main.py --panel data/panel.csv
+```
+
+`fetch_tushare.py` 使用的接口与对应因子：
+
+| Tushare 接口 | 关键字段 | 用途 | 积分门槛 |
+|---|---|---|---|
+| `daily` | `close, pct_chg, amount` | 收盘价、除权日收益、成交额 | 120 起 |
+| `adj_factor` | `adj_factor` | 后复权价 `close * adj_factor` | 2000 起 |
+| `daily_basic` | `pe_ttm, total_mv, limit_status` | 价值 `1/PE`、市值、涨跌停状态 | 2000 起 |
+| `fina_indicator_vip` | `roe_waa, ann_date` | 质量因子（按公告日 PIT 对齐） | 5000 |
+| `stock_basic` | `industry, name, list_date` | 行业中性化、ST/次新过滤 | 低门槛 |
+| `suspend_d` | `suspend_type` | 停牌不可成交标记 | 2000 起 |
+| `trade_cal` | `cal_date, is_open` | 交易日历 | 低门槛 |
+
+数据文件 `data/panel.csv` 与 `token.txt` 均已加入 `.gitignore`，不会上传到 GitHub。高校师生可向 Tushare 申请免费 2000/5000 积分权限。
+
+后续进阶：
+1. 把 `tradable` 标记接入 `backtest.py`，过滤停牌 / 涨跌停 / ST / 次新。
+2. 增加滚动窗口样本外检验（walk-forward）与 Barra 风格归因。
+3. 把真实结果图表与结论写进 README 或 `docs/report.md`。
 
 ## 简历里可以这样写
 

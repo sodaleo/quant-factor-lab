@@ -1,9 +1,11 @@
 """One-command end-to-end factor research demo (zero third-party deps).
 
-Run:  python main.py
+Run with bundled synthetic data:  python main.py
+Run with Tushare real data:       python fetch_tushare.py && python main.py --panel data/panel.csv
 """
 from __future__ import annotations
 
+import argparse
 import csv
 from pathlib import Path
 
@@ -18,16 +20,35 @@ RESULTS = ROOT / "results"
 RESULTS.mkdir(exist_ok=True)
 
 
-def prepare_panel() -> list[dict]:
-    panel = compute_factors(make_synthetic_panel())
+def load_panel_csv(path: Path) -> list[dict]:
+    """Load a long-format panel CSV (e.g. produced by fetch_tushare.py)."""
+    rows: list[dict] = []
+    with path.open("r", newline="", encoding="utf-8-sig") as f:
+        for raw in csv.DictReader(f):
+            row: dict = {"date": raw["date"], "ticker": raw["ticker"]}
+            for col in ("close", "ret", "pe", "roe", "log_mcap"):
+                v = raw.get(col, "")
+                row[col] = float(v) if v not in ("", None) else None
+            ind = raw.get("industry", "")
+            row["industry"] = int(float(ind)) if ind not in ("", None) else -1
+            rows.append(row)
+    return rows
+
+
+def prepare_panel(panel: list[dict] | None = None) -> list[dict]:
+    if panel is None:
+        panel = make_synthetic_panel()
+    panel = compute_factors(panel)
     panel = add_forward_returns(panel)
     for col in FACTOR_COLS:
         panel = neutralize(panel, col, demean=True, regress_size=(col != "size"))
     return panel
 
 
-def write_svg_nav(dates: list[str], net: list[float], path: Path) -> None:
+def write_svg_nav(dates: list[str], net: list[float], path: Path, cost_bps: float = 10.0) -> None:
     """Draw a minimal equity curve as standalone SVG (no plotting library)."""
+    if not net:
+        return
     nav = []
     v = 1.0
     for r in net:
@@ -49,7 +70,7 @@ def write_svg_nav(dates: list[str], net: list[float], path: Path) -> None:
         f'stroke="#888780" stroke-width="1" stroke-dasharray="4 4"/>'
         f'<polyline fill="none" stroke="#185FA5" stroke-width="2" points="{" ".join(pts)}"/>'
         f'<text x="{pad}" y="22" font-size="13" fill="#0C447C">'
-        f'Out-of-sample net NAV (10 bps one-way cost)</text>'
+        f'Out-of-sample net NAV ({cost_bps:g} bps one-way cost)</text>'
         f'<text x="{pad}" y="{h-10}" font-size="11" fill="#5F5E5A">{dates[0]}</text>'
         f'<text x="{w-pad}" y="{h-10}" font-size="11" fill="#5F5E5A" text-anchor="end">{dates[-1]}</text>'
         f'</svg>'
@@ -57,8 +78,9 @@ def write_svg_nav(dates: list[str], net: list[float], path: Path) -> None:
     path.write_text(svg, encoding="utf-8")
 
 
-def run() -> None:
-    panel = prepare_panel()
+def run(panel_path: Path | None = None, cost_bps: float = 10.0) -> None:
+    raw = load_panel_csv(panel_path) if panel_path is not None else None
+    panel = prepare_panel(raw)
     dates = sorted({r["date"] for r in panel})
     split = dates[int(len(dates) * 0.6)]
     insample = [r for r in panel if r["date"] < split]
@@ -96,7 +118,7 @@ def run() -> None:
         writer.writerows(ic_rows)
 
     for label, data in (("In-sample", insample), ("Out-of-sample", oos)):
-        bt = long_short_backtest(data, "composite", cost_bps=10.0)
+        bt = long_short_backtest(data, "composite", cost_bps=cost_bps)
         mg, mn = bt["metrics_gross"], bt["metrics_net"]
         print(f"\n[{label}] gross Sharpe={mg['sharpe']:.2f}, ann={mg['ann_ret']:.2%}, maxDD={mg['max_dd']:.2%}")
         print(
@@ -108,7 +130,7 @@ def run() -> None:
                 w = csv.writer(f)
                 w.writerow(["date", "net_ret", "turnover"])
                 w.writerows(zip(bt["dates"], bt["net"], bt["turnover"]))
-            write_svg_nav(bt["dates"], bt["net"], RESULTS / "equity_curve.svg")
+            write_svg_nav(bt["dates"], bt["net"], RESULTS / "equity_curve.svg", cost_bps)
             print(f"Chart saved: {RESULTS / 'equity_curve.svg'}")
 
     print(f"\nSaved: {RESULTS / 'factor_ic.csv'}, {RESULTS / 'oos_nav.csv'}")
@@ -132,4 +154,10 @@ def add_composite(rows: list[dict], weights: dict[str, float]) -> list[dict]:
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description="Multi-factor research pipeline")
+    parser.add_argument("--panel", type=Path, default=None,
+                        help="Path to a real panel CSV (default: built-in synthetic data)")
+    parser.add_argument("--cost-bps", type=float, default=10.0,
+                        help="One-way transaction cost in basis points")
+    args = parser.parse_args()
+    run(panel_path=args.panel, cost_bps=args.cost_bps)

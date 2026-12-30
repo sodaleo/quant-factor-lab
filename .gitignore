@@ -8,5 +8,7 @@ venv/
 .ipynb_checkpoints/
 .DS_Store
 data/raw/
+data/panel.csv
+token.txt
 results/*.csv
 results/*.png
