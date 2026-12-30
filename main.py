@@ -35,10 +35,15 @@ def load_panel_csv(path: Path) -> list[dict]:
     return rows
 
 
-def prepare_panel(panel: list[dict] | None = None) -> list[dict]:
+def prepare_panel(panel: list[dict] | None = None,
+                  momentum_window: int = 20, vol_window: int = 20) -> list[dict]:
     if panel is None:
         panel = make_synthetic_panel()
-    panel = compute_factors(panel)
+    n_dates = len({r["date"] for r in panel})
+    cap = max(2, n_dates // 4)
+    panel = compute_factors(panel,
+                            momentum_window=min(momentum_window, cap),
+                            vol_window=min(vol_window, cap))
     panel = add_forward_returns(panel)
     for col in FACTOR_COLS:
         panel = neutralize(panel, col, demean=True, regress_size=(col != "size"))
@@ -78,9 +83,10 @@ def write_svg_nav(dates: list[str], net: list[float], path: Path, cost_bps: floa
     path.write_text(svg, encoding="utf-8")
 
 
-def run(panel_path: Path | None = None, cost_bps: float = 10.0) -> None:
+def run(panel_path: Path | None = None, cost_bps: float = 10.0,
+        momentum_window: int = 20, vol_window: int = 20) -> None:
     raw = load_panel_csv(panel_path) if panel_path is not None else None
-    panel = prepare_panel(raw)
+    panel = prepare_panel(raw, momentum_window=momentum_window, vol_window=vol_window)
     dates = sorted({r["date"] for r in panel})
     split = dates[int(len(dates) * 0.6)]
     insample = [r for r in panel if r["date"] < split]
@@ -159,5 +165,8 @@ if __name__ == "__main__":
                         help="Path to a real panel CSV (default: built-in synthetic data)")
     parser.add_argument("--cost-bps", type=float, default=10.0,
                         help="One-way transaction cost in basis points")
+    parser.add_argument("--momentum-window", type=int, default=20)
+    parser.add_argument("--vol-window", type=int, default=20)
     args = parser.parse_args()
-    run(panel_path=args.panel, cost_bps=args.cost_bps)
+    run(panel_path=args.panel, cost_bps=args.cost_bps,
+        momentum_window=args.momentum_window, vol_window=args.vol_window)

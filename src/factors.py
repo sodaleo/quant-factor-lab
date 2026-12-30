@@ -39,9 +39,9 @@ def compute_factors(
             vol = _stdev(past_rets) if len(past_rets) >= vol_window // 2 else None
             r["volatility"] = vol
             r["low_vol"] = -vol if vol is not None else None
-            r["value"] = 1.0 / r["pe"]
-            r["quality"] = r["roe"]
-            r["size"] = r["log_mcap"]
+            r["value"] = 1.0 / r["pe"] if r.get("pe") not in (None, 0) else None
+            r["quality"] = r.get("roe")
+            r["size"] = r.get("log_mcap")
     return out
 
 

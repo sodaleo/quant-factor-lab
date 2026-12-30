@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 DAILY_FIELDS = "ts_code,trade_date,close,pre_close,pct_chg,vol,amount"
-BASIC_FIELDS = "ts_code,trade_date,pe_ttm,total_mv,circ_mv,turnover_rate,limit_status"
+BASIC_FIELDS = "ts_code,trade_date,pe_ttm,pb,ps_ttm,dv_ttm,total_mv,circ_mv,turnover_rate,limit_status"
 ADJ_FIELDS = "ts_code,trade_date,adj_factor"
 FINA_FIELDS = "ts_code,ann_date,end_date,roe_waa,roe_dt"
 LIMIT_UP_DOWN = {2, 3, 5, 6}  # from daily_basic.limit_status output notes
@@ -44,6 +44,33 @@ DAILY_PANEL_COLS = [
     "date", "ticker", "close", "ret", "pe", "log_mcap", "industry",
     "tradable", "turnover_rate", "limit_status", "amount", "name", "market",
 ]
+
+
+def optional_api(pro, name: str, quiet: bool = False, **kwargs):
+    """Call an API, degrading gracefully when the token lacks permission."""
+    try:
+        return call_api(pro, name, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        if any(k in msg for k in ("没有接口", "权限", "积分", "频率超限")):
+            if not quiet:
+                print(f"  [skip] {name}: token 无访问权限（可去 Tushare 提升积分后重跑）", flush=True)
+            return None
+        raise
+
+
+def cached_api(pro, name: str, key: str, optional: bool = False, **kwargs):
+    """Cache each date's API response locally so re-runs never waste quota."""
+    import pandas as pd
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    f = CACHE_DIR / f"{name}_{key}.csv"
+    if f.exists():
+        return pd.read_csv(f, dtype={"ts_code": str, "trade_date": str})
+    df = optional_api(pro, name, **kwargs) if optional else call_api(pro, name, **kwargs)
+    if df is not None and not df.empty:
+        df.to_csv(f, index=False)
+    return df
 
 
 def _num(frame, col: str):
@@ -82,6 +109,8 @@ def call_api(pro, name: str, retries: int = 4, **kwargs):
             return getattr(pro, name)(**kwargs)
         except Exception as exc:  # noqa: BLE001 - SDK raises plain Exception
             msg = str(exc)
+            if "1次/小时" in msg:
+                raise  # hourly quota: waiting 61s cannot help, degrade immediately
             rate_limited = any(k in msg for k in ("每分钟", "频次", "429", "频率"))
             if rate_limited and attempt < retries - 1:
                 print(f"  [rate limit] {name}: wait 61s then retry ({attempt + 1}/{retries})", flush=True)
@@ -101,49 +130,92 @@ def _to_float(v):
         return None
 
 
-def load_meta(pro) -> "object":
-    """Load stock static metadata for L/D/P statuses and map industry names to ints."""
+CACHE_DIR = ROOT / "data" / "cache"
+
+
+def load_meta(pro, light: bool = False) -> "object":
+    """Load stock static metadata (cached) and map industry names to ints."""
     import pandas as pd
 
-    frames = []
-    for status in ("L", "D", "P"):
-        df = call_api(pro, "stock_basic", list_status=status,
-                      fields="ts_code,name,industry,market,list_date")
-        if df is not None and not df.empty:
-            frames.append(df)
-    if not frames:
-        raise RuntimeError("stock_basic 返回为空，请检查 token 与积分权限")
-    meta = pd.concat(frames, ignore_index=True).drop_duplicates("ts_code")
+    if light:
+        return pd.DataFrame(columns=["ts_code", "name", "industry", "market", "list_date",
+                                     "industry_code"]), {}
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = CACHE_DIR / "stock_basic.csv"
+    if cache_file.exists():
+        meta = pd.read_csv(cache_file, dtype={"ts_code": str, "list_date": str})
+    else:
+        frames = []
+        for status in ("L", "D", "P"):
+            df = optional_api(pro, "stock_basic", list_status=status,
+                              fields="ts_code,name,industry,market,list_date")
+            if df is not None and not df.empty:
+                frames.append(df)
+        if not frames:
+            raise RuntimeError("stock_basic 返回为空，请检查 token 与积分权限")
+        meta = pd.concat(frames, ignore_index=True).drop_duplicates("ts_code")
+        meta.to_csv(cache_file, index=False)
     industries = sorted({str(v) for v in meta["industry"].dropna().unique() if str(v) not in ("", "nan")})
     ind_map = {name: i for i, name in enumerate(industries)}
     meta["industry_code"] = meta["industry"].map(ind_map)
     return meta, ind_map
 
 
-def load_trading_days(pro, start: str, end: str) -> list[str]:
+def load_trading_days(pro, start: str, end: str, light: bool = False) -> list[str]:
+    """Load trading calendar from local cache, Tushare, or weekday fallback."""
     import pandas as pd
 
-    df = call_api(pro, "trade_cal", exchange="SSE", start_date=start,
-                  end_date=end, is_open="1", fields="exchange,cal_date,is_open")
-    if df is None or df.empty:
-        raise RuntimeError("trade_cal 返回为空")
-    return sorted(df["cal_date"].astype(str).tolist())
+    if light:
+        return [d for d in pd.bdate_range(start, end).strftime("%Y%m%d").tolist()
+                if start <= d <= end]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = CACHE_DIR / "trade_cal.csv"
+    if cache_file.exists():
+        df = pd.read_csv(cache_file, dtype={"cal_date": str})
+        return sorted(df.loc[(df["cal_date"] >= start) & (df["cal_date"] <= end), "cal_date"].tolist())
+    try:
+        df = call_api(pro, "trade_cal", exchange="SSE", start_date="20000101", end_date="20301231",
+                      is_open="1", fields="exchange,cal_date,is_open")
+        if df is not None and not df.empty:
+            df[["cal_date"]].to_csv(cache_file, index=False)
+            return sorted(df.loc[(df["cal_date"] >= start) & (df["cal_date"] <= end), "cal_date"].tolist())
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] trade_cal 暂不可用（{str(exc)[:60]}），回退为工作日近似", flush=True)
+    days = pd.bdate_range(start, end).strftime("%Y%m%d").tolist()
+    return [d for d in days if start <= d <= end]
 
 
-def build_daily_panel(pro, days: list[str], meta, min_amount: float) -> "object":
-    """Loop by trade_date and merge daily / daily_basic / adj_factor / suspend_d."""
+def build_daily_panel(pro, days: list[str], meta, min_amount: float,
+                      light: bool = False) -> "object":
+    """Loop by trade_date and merge daily / daily_basic / adj_factor / suspend_d.
+
+    With light=True only daily is used (fast, no 1-req/min endpoints); a
+    dividend/split-adjusted price index is reconstructed from pct_chg.
+    """
     import pandas as pd
 
     meta_idx = meta.set_index("ts_code")
     parts = []
+    basic_ok = adj_ok = susp_ok = True
+    price_idx: dict[str, float] = {}
     for i, d in enumerate(days, 1):
-        daily = call_api(pro, "daily", trade_date=d, fields=DAILY_FIELDS)
+        daily = cached_api(pro, "daily", d, trade_date=d, fields=DAILY_FIELDS)
         if daily is None or daily.empty:
             continue
-        basic = call_api(pro, "daily_basic", trade_date=d, fields=BASIC_FIELDS)
-        adj = call_api(pro, "adj_factor", trade_date=d, fields=ADJ_FIELDS)
-        susp = call_api(pro, "suspend_d", trade_date=d, suspend_type="S",
-                        fields="ts_code,trade_date")
+        basic = adj = susp = None
+        if not light:
+            if basic_ok:
+                basic = cached_api(pro, "daily_basic", d, optional=True,
+                                   trade_date=d, fields=BASIC_FIELDS)
+                basic_ok = basic is not None
+            if adj_ok:
+                adj = cached_api(pro, "adj_factor", d, optional=True,
+                                 trade_date=d, fields=ADJ_FIELDS)
+                adj_ok = adj is not None
+            if susp_ok:
+                susp = cached_api(pro, "suspend_d", d, optional=True,
+                                  trade_date=d, suspend_type="S", fields="ts_code,trade_date")
+                susp_ok = susp is not None
 
         frame = daily
         for extra in (basic, adj):
@@ -154,9 +226,18 @@ def build_daily_panel(pro, days: list[str], meta, min_amount: float) -> "object"
         frame["date"] = d[:4] + "-" + d[4:6] + "-" + d[6:8]
         frame["ticker"] = frame["ts_code"]
         frame["ret"] = pd.to_numeric(frame["pct_chg"], errors="coerce") / 100.0
-        frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
-        if "adj_factor" in frame:
-            frame["close"] = frame["close"] * pd.to_numeric(frame["adj_factor"], errors="coerce")
+        if "adj_factor" in frame and frame["adj_factor"].notna().any():
+            frame["close"] = pd.to_numeric(frame["close"], errors="coerce") * pd.to_numeric(
+                frame["adj_factor"], errors="coerce"
+            )
+        else:
+            # Reconstruct a total-return price index from adjusted daily returns.
+            closes = []
+            for t, r in zip(frame["ticker"], frame["ret"]):
+                if _to_float(r) is not None:
+                    price_idx[t] = price_idx.get(t, 10.0) * (1.0 + r)
+                closes.append(price_idx.get(t))
+            frame["close"] = closes
         frame["pe"] = _num(frame, "pe_ttm")
         frame.loc[frame["pe"] <= 0, "pe"] = None  # loss-making firms have no valid E/P
         mv = _num(frame, "total_mv")
@@ -165,15 +246,19 @@ def build_daily_panel(pro, days: list[str], meta, min_amount: float) -> "object"
         frame["limit_status"] = _num(frame, "limit_status")
         frame["amount"] = _num(frame, "amount")
 
-        info = frame["ticker"].map(meta_idx["industry_code"])
+        info = frame["ticker"].map(meta_idx["industry_code"]) if not meta.empty else None
         frame["industry"] = info
-        frame["name"] = frame["ticker"].map(meta_idx["name"])
-        frame["market"] = frame["ticker"].map(meta_idx["market"])
-        list_date = pd.to_datetime(frame["ticker"].map(meta_idx["list_date"]), errors="coerce")
-        cur_date = pd.to_datetime(d, format="%Y%m%d")
-        age_ok = (cur_date - list_date).dt.days >= 120
-        name = frame["name"].fillna("").astype(str)
-        not_st = ~name.str.contains("ST", case=False, regex=False)
+        frame["name"] = frame["ticker"].map(meta_idx["name"]) if not meta.empty else None
+        frame["market"] = frame["ticker"].map(meta_idx["market"]) if not meta.empty else None
+        if not meta.empty:
+            list_date = pd.to_datetime(frame["ticker"].map(meta_idx["list_date"]), errors="coerce")
+            cur_date = pd.to_datetime(d, format="%Y%m%d")
+            age_ok = (cur_date - list_date).dt.days >= 120
+            name = frame["name"].fillna("").astype(str)
+            not_st = ~name.str.contains("ST", case=False, regex=False)
+        else:
+            age_ok = pd.Series(True, index=frame.index)
+            not_st = pd.Series(True, index=frame.index)
         not_suspended = ~frame["ticker"].isin(suspended)
         not_limit = ~frame["limit_status"].isin(LIMIT_UP_DOWN)
         liquid = frame["amount"].fillna(0) >= min_amount
@@ -206,17 +291,18 @@ def load_fundamentals(pro, start: str, end: str, fallback_stocks: int = 0) -> "o
     ]
     frames = []
     for period in periods:
-        df = call_api(pro, "fina_indicator_vip", period=period, fields=FINA_FIELDS)
+        df = optional_api(pro, "fina_indicator_vip", period=period, fields=FINA_FIELDS)
         if df is not None and not df.empty:
             frames.append(df)
+        else:
+            break  # permission denied or no data -> stop looping periods
     if frames:
         fina = pd.concat(frames, ignore_index=True)
     elif fallback_stocks > 0:
         print("  fina_indicator_vip 不可用，改用逐只股票 fina_indicator（仅限小股票池）")
-        print("  提示：逐只拉取速度慢且不适合全市场，建议升级到 5000 积分后用 VIP 接口")
         codes = call_api(pro, "stock_basic", list_status="L", fields="ts_code")["ts_code"].tolist()
         for code in codes[:fallback_stocks]:
-            df = call_api(pro, "fina_indicator", ts_code=code, fields=FINA_FIELDS)
+            df = optional_api(pro, "fina_indicator", quiet=True, ts_code=code, fields=FINA_FIELDS)
             if df is not None and not df.empty:
                 frames.append(df)
         fina = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -263,21 +349,30 @@ def main() -> None:
                         help="Minimum daily amount in 千元 (default 10000 = 1000万元)")
     parser.add_argument("--fina-fallback", type=int, default=0,
                         help="If fina_indicator_vip unavailable, pull this many stocks one by one")
+    parser.add_argument("--light", action="store_true",
+                        help="Only use daily (fast); reconstruct adjusted price from pct_chg")
+    parser.add_argument("--max-days", type=int, default=0,
+                        help="Limit number of trading days (useful for a quick trial)")
     args = parser.parse_args()
 
     import pandas as pd
 
     pro = get_pro(args.token)
     print("1/4 loading trading calendar and stock metadata ...", flush=True)
-    days = load_trading_days(pro, args.start, args.end)
-    meta, ind_map = load_meta(pro)
+    days = load_trading_days(pro, args.start, args.end, light=args.light)
+    if args.max_days > 0:
+        days = days[:args.max_days]
+    meta, ind_map = load_meta(pro, light=args.light)
     print(f"    {len(days)} trading days, {len(meta)} stocks, {len(ind_map)} industries", flush=True)
 
-    print("2/4 fetching daily / daily_basic / adj_factor / suspend_d ...", flush=True)
-    panel = build_daily_panel(pro, days, meta, args.min_amount)
+    mode = "daily only (light)" if args.light else "daily + optional basic/adj/suspend"
+    print(f"2/4 fetching {mode} ...", flush=True)
+    panel = build_daily_panel(pro, days, meta, args.min_amount, light=args.light)
 
     print("3/4 fetching point-in-time ROE ...", flush=True)
-    fina = load_fundamentals(pro, args.start, args.end, fallback_stocks=args.fina_fallback)
+    fina = None if args.light else load_fundamentals(
+        pro, args.start, args.end, fallback_stocks=args.fina_fallback
+    )
     panel = attach_point_in_time_roe(panel, fina)
 
     out = Path(args.output)

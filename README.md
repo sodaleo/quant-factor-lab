@@ -87,10 +87,16 @@ size        IS mean IC=-0.0126  ICIR=-0.24  t=-2.89
 
 ```bash
 pip install tushare pandas
-set TUSHARE_TOKEN=你的token          # PowerShell: $env:TUSHARE_TOKEN="你的token"
+$env:TUSHARE_TOKEN="你的token"       # 或写入本地 token.txt（已 gitignore）
+# 低积分 token（仅 daily 可高频调用）：先跑 light 模式做动量+低波
+python fetch_tushare.py --start 20240101 --end 20241231 --light
+python main.py --panel data/panel.csv
+# 5000 积分以上 token：跑完整 5 因子
 python fetch_tushare.py --start 20200101 --end 20251231
 python main.py --panel data/panel.csv
 ```
+
+`fetch_tushare.py` 会按 token 权限**自动降级**（缺 `daily_basic`/`adj_factor`/财报/停牌接口时跳过对应因子并提示），并把每日响应缓存到 `data/cache/` 避免重复消耗调用配额。`--max-days N` 可先小样本试跑；`main.py` 对短面板会自动缩小动量/波动窗口。
 
 `fetch_tushare.py` 使用的接口与对应因子：
 

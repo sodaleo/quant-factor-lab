@@ -53,7 +53,12 @@ def neutralize(
     """
     out = [dict(r) for r in rows]
     for grp in group_by_date(out).values():
-        valid = [r for r in grp if r.get(col) is not None]
+        valid = [
+            r for r in grp
+            if r.get(col) is not None
+            and (not regress_size or r.get(size_col) is not None)
+            and (not demean or by not in r or r.get(by) is not None)
+        ]
         if len(valid) < 2:
             continue
         vals = standardize(winsorize([r[col] for r in valid]))
